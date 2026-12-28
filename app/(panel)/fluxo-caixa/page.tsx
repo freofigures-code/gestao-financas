@@ -6,6 +6,8 @@ import { useMonth } from "@/components/month-provider";
 import { useCashflow } from "@/hooks/use-cashflow";
 import { useMonthSummary } from "@/hooks/use-month-summary";
 import { CashEntryForm } from "@/components/cash-entry-form";
+import { BankToggle } from "@/components/bank-toggle";
+import { useBankEnabled } from "@/hooks/use-bank-enabled";
 import { MetricCard } from "@/components/metric-card";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -181,6 +183,7 @@ function groupTransfers(rows: any[]): TransferGroup[] {
 
       let description = "Transferência entre contas";
       const kinds = new Set(group.map((row) => accountOf(row)?.kind));
+      if (kinds.has("shopee_wallet") && kinds.has("bank")) description = inAccount?.kind === "bank" ? "Saque Shopee via Pix" : "Saque Shopee via Pix devolvido";
       if (kinds.has("shopee_wallet") && kinds.has("transit")) description = "Saque Shopee iniciado";
       if (kinds.has("transit") && kinds.has("bank")) description = "Saque Shopee recebido no banco";
       if (outAccount?.kind === "transit" && inAccount?.kind === "shopee_wallet") description = "Saque Shopee cancelado";
@@ -235,7 +238,8 @@ export default function Fluxo() {
   const [walletEntriesLoading, setWalletEntriesLoading] = useState(true);
   const [walletEntriesError, setWalletEntriesError] = useState<string | null>(null);
 
-  const [pluggy, setPluggy] = useState<PluggyState>({ connected: false, accountId: "", lastSyncAt: null, account: null });
+  const bank = useBankEnabled();
+  const [pluggyState, setPluggy] = useState<PluggyState>({ connected: false, accountId: "", lastSyncAt: null, account: null });
   const [pluggyTransactions, setPluggyTransactions] = useState<PluggyTransaction[]>([]);
   const [pluggyLoading, setPluggyLoading] = useState(true);
   const [pluggySyncing, setPluggySyncing] = useState(false);
@@ -244,6 +248,13 @@ export default function Fluxo() {
   const [expenseCategories, setExpenseCategories] = useState<ExpenseCategory[]>([]);
   const [analyticsLoading, setAnalyticsLoading] = useState(true);
   const [selectedComparisonCategory, setSelectedComparisonCategory] = useState("");
+
+  // Com o banco desligado, a tela funciona como se não houvesse integração: saídas vêm do cadastro manual.
+  const bankOff = bank.enabled === false;
+  const pluggy = useMemo<PluggyState>(
+    () => (bankOff ? { ...pluggyState, connected: false, account: null } : pluggyState),
+    [bankOff, pluggyState],
+  );
 
   const shopeeEntries = useMemo(() => walletEntries.filter((row) => isShopeeSaleEntry(row)), [walletEntries]);
   const registeredPaidExpenses = useMemo(() => movements.filter((row: any) => isRegisteredPaidExpense(row)), [movements]);
@@ -654,17 +665,20 @@ export default function Fluxo() {
 
   return (
     <div className="space-y-5">
-      <div>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
         <h1 className="text-2xl font-bold">Fluxo de Caixa</h1>
         <p className="text-sm text-muted-foreground">
           Entradas são vendas liberadas na Carteira Shopee. {pluggy.connected ? "Saídas de caixa e saldo bancário vêm da conta Nubank PJ; categorias e gastos são classificados em Compras." : "Saídas são os pagamentos cadastrados manualmente no painel."}
         </p>
+        </div>
+        <BankToggle enabled={bank.enabled} saving={bank.saving} onToggle={() => { void bank.toggle(); }} />
       </div>
 
       <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
         <MetricCard label="Entradas Shopee no mês" value={formatBRL(shopeeEntriesTotal.toFixed(2))} />
         <MetricCard label="Saídas pagas no mês" value={pluggyLoading ? "Carregando..." : formatBRL(paidExpensesTotal.toFixed(2))} />
-        <MetricCard label={bankCardLabel} value={pluggyLoading ? "Carregando..." : bankCardValue} />
+        {bankOff ? null : <MetricCard label={bankCardLabel} value={pluggyLoading || bank.enabled === null ? "Carregando..." : bankCardValue} />}
         <MetricCard label="Saldo Carteira Shopee" value={formatBRL(summary?.shopee_wallet_balance ?? "0")} />
       </div>
 
@@ -681,7 +695,7 @@ export default function Fluxo() {
           ) : (
             <>
               <p><span className="font-medium text-foreground">Saídas:</span> gastos cadastrados por você e efetivamente pagos.</p>
-              <p><span className="font-medium text-foreground">Banco / caixa disponível:</span> saldo inicial + movimentações manuais registradas até o fim do mês.</p>
+              {bankOff ? <p><span className="font-medium text-foreground">Banco desativado:</span> saldo e movimentações do banco estão ocultos. Nada foi apagado; use o botão no topo para ativar.</p> : <p><span className="font-medium text-foreground">Banco / caixa disponível:</span> saldo inicial + movimentações manuais registradas até o fim do mês.</p>}
             </>
           )}
           <p><span className="font-medium text-foreground">Saque da Shopee:</span> é transferência para o banco; não aumenta “Entradas Shopee” e não vira despesa.</p>
@@ -705,12 +719,12 @@ export default function Fluxo() {
           </CardContent>
         </Card>
       ) : (
-        <div className="grid gap-4 xl:grid-cols-[1.4fr_1fr]">
+        <div className={bankOff ? "grid gap-4" : "grid gap-4 xl:grid-cols-[1.4fr_1fr]"}>
           <Card>
             <CardHeader><CardTitle>Adicionar custo / investimento / saída</CardTitle></CardHeader>
             <CardContent><CashEntryForm type="expense" month={month} onDone={() => { void refreshAll(); }} /></CardContent>
           </Card>
-          <Card>
+          {bankOff ? null : <Card>
             <CardHeader>
               <CardTitle>Saldo inicial do banco / caixa</CardTitle>
               <p className="text-sm text-muted-foreground">Use somente enquanto o Nubank PJ não estiver integrado.</p>
@@ -726,7 +740,7 @@ export default function Fluxo() {
                 </>
               )}
             </CardContent>
-          </Card>
+          </Card>}
         </div>
       )}
 
