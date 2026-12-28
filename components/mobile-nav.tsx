@@ -7,6 +7,7 @@ import { cn } from "@/lib/utils";
 const items = [
   ["/dashboard", "Dashboard"],
   ["/vendas", "Vendas"],
+  ["/estoque", "Estoque"],
   ["/fluxo-caixa", "Caixa"],
   ["/contas-pagar", "A pagar"],
   ["/resumo", "Resumo"],

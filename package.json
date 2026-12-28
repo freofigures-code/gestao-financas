@@ -8,7 +8,7 @@
     "start": "next start",
     "lint": "next lint",
     "typecheck": "tsc --noEmit",
-    "test:finance": "tsx scripts/test-finance.ts",
+    "test:finance": "tsx scripts/test-finance.ts && tsx scripts/test-stock.ts",
     "validate": "npm run typecheck && npm run test:finance && npm run build"
   },
   "dependencies": {
