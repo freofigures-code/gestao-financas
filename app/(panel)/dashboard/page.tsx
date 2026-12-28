@@ -28,6 +28,9 @@ import {
 import Decimal from "decimal.js";
 import { useMonth } from "@/components/month-provider";
 import { useMonthSummary } from "@/hooks/use-month-summary";
+import { useBankEnabled } from "@/hooks/use-bank-enabled";
+import { useSalesAccuracy } from "@/hooks/use-sales-accuracy";
+import { BankToggle } from "@/components/bank-toggle";
 import { formatBRL } from "@/lib/money";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
@@ -74,7 +77,7 @@ function KpiCard({
       <div className="flex items-start justify-between gap-4">
         <div className="min-w-0">
           <div className="text-sm font-medium text-muted-foreground">{label}</div>
-          <div className="mt-3 truncate text-2xl font-bold tracking-tight xl:text-3xl">{value}</div>
+          <div className="mt-3 whitespace-nowrap text-2xl font-bold tracking-tight xl:text-xl 2xl:text-2xl">{value}</div>
           <div className="mt-2 text-xs text-muted-foreground">{detail}</div>
         </div>
         <div className={cn("flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl", toneClasses[tone].icon)}>
@@ -129,6 +132,8 @@ function LoadingDashboard() {
 export default function Dashboard() {
   const { month } = useMonth();
   const { summary, daily, top, loading, error } = useMonthSummary(month);
+  const bank = useBankEnabled();
+  const accuracy = useSalesAccuracy(month);
 
   if (loading) return <LoadingDashboard />;
   if (error) {
@@ -205,6 +210,20 @@ export default function Dashboard() {
           tone={cashPositive ? "indigo" : "rose"}
         />
       </section>
+
+      {accuracy ? (
+        <section className="rounded-2xl border bg-card p-5 text-sm shadow-sm">
+          <h2 className="font-semibold">Quanto do líquido já é definitivo</h2>
+          <div className="mt-3 grid gap-3 sm:grid-cols-3">
+            <div><div className="text-xs text-muted-foreground">Real · pedidos concluídos ({accuracy.real.count})</div><div className="mt-0.5 font-semibold text-emerald-600 dark:text-emerald-400">{formatBRL(accuracy.real.net)}</div></div>
+            <div><div className="text-xs text-muted-foreground">Previsto pela Shopee ({accuracy.forecast.count})</div><div className="mt-0.5 font-semibold text-amber-600 dark:text-amber-400">{formatBRL(accuracy.forecast.net)}</div></div>
+            <div><div className="text-xs text-muted-foreground">Estimado pela sua taxa ({accuracy.estimate.count})</div><div className="mt-0.5 font-semibold">{formatBRL(accuracy.estimate.net)}</div></div>
+          </div>
+          <p className="mt-3 text-xs text-muted-foreground">{accuracy.checked} pedido(s) batem centavo a centavo com a Carteira Shopee.</p>
+          {accuracy.different.length ? <p className="mt-1 text-xs text-rose-600 dark:text-rose-400">Conferir {accuracy.different.length} pedido(s) com diferença: {accuracy.different.slice(0, 5).join(", ")}{accuracy.different.length > 5 ? "..." : ""}</p> : null}
+          {accuracy.missingCost ? <p className="mt-1 text-xs text-amber-700 dark:text-amber-400">{accuracy.missingCost} pedido(s) têm produto sem gramas de filamento cadastradas: o lucro deles está maior que o real.</p> : null}
+        </section>
+      ) : null}
 
       <section className="grid gap-4 xl:grid-cols-3">
         <Card className="overflow-hidden border-0 shadow-sm ring-1 ring-border xl:col-span-2">
@@ -296,19 +315,20 @@ export default function Dashboard() {
 
         <Card className="border-0 shadow-sm ring-1 ring-border">
           <CardHeader className="p-6 pb-3">
-            <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center gap-3">
               <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-500/10 text-emerald-600"><Banknote size={19} /></div>
               <div>
                 <CardTitle className="text-base">Caixa real e obrigações</CardTitle>
                 <p className="mt-0.5 text-xs text-muted-foreground">Dinheiro movimentado e valores em aberto</p>
               </div>
+              <div className="sm:ml-auto"><BankToggle enabled={bank.enabled} saving={bank.saving} onToggle={() => { void bank.toggle(); }} /></div>
             </div>
           </CardHeader>
           <CardContent className="grid gap-3 p-6 pt-2 sm:grid-cols-2">
             <CompactMetric label="Entradas reais" value={formatBRL(summary.cash_in_total)} icon={ArrowUpRight} direction="up" />
             <CompactMetric label="Saídas reais" value={formatBRL(summary.cash_out_total)} icon={ArrowDownRight} direction="down" />
-            <CompactMetric label="Entradas no banco" value={formatBRL(summary.bank_in_total)} icon={Landmark} direction="up" />
-            <CompactMetric label="Saídas do banco" value={formatBRL(summary.bank_out_total)} icon={Landmark} direction="down" />
+            {bank.enabled ? <CompactMetric label="Entradas no banco" value={formatBRL(summary.bank_in_total)} icon={Landmark} direction="up" /> : null}
+            {bank.enabled ? <CompactMetric label="Saídas do banco" value={formatBRL(summary.bank_out_total)} icon={Landmark} direction="down" /> : null}
             <CompactMetric label="Contas a pagar" value={formatBRL(summary.payables_open_total)} icon={Clock3} />
             <CompactMetric label="Carteira Shopee" value={formatBRL(summary.shopee_wallet_balance)} icon={WalletCards} />
           </CardContent>
