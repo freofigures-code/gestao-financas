@@ -100,6 +100,7 @@ const shop = buildPlan({ ...base, variants: real, links: [], orders: [...sale("n
 const ids = (query: string) => searchPieces(shop.pieces, query).map((piece) => piece.id);
 eq(ids("nossa senhorabde 15cm"), ["ns", "ap", "mj", "dup"], "erro de digitação; mais vendida primeiro");
 eq(ids("sagrada familia de parede de 15cm"), ["sf"], "só a que é de parede");
+eq([ids("nossa senhora aparecida quinze centímetros"), sameTerm("Aparecida de quinze centímetros", "aparecida 15cm")], [["ap"], true], "tamanho falado por extenso");
 eq(ids("sagrada família 15"), ["sf", "sfp"], "as duas famílias");
 eq([ids("aparesida 15"), ids("sagrado coracao 15 cm"), ids("dragao")], [["ap"], ["scm"], []], "acento, tamanho digitado errado e peça inexistente");
 eq(termKey("Nossa Senhora de 15 cm"), termKey("nossa senhora 15cm"), "mesma expressão, mesma chave");

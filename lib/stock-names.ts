@@ -31,7 +31,11 @@ export function nickname(name: string) {
 }
 
 const IGNORED = new Set([...JOINERS, "cm", "peca", "pecas", "um", "uma", "mais", "pronta", "prontas", "anuncio", "tamanho", "unidade", "unidades"]);
-const tokens = (value: string) => plain(value).replace(/(\d+)\s*c?m\b/g, "$1").split(/[^a-z0-9]+/).filter((word) => word && !IGNORED.has(word));
+/** Tamanho falado: a transcrição pode escrever "vinte e cinco centímetros". */
+const SPOKEN: [RegExp, string][] = [[/\bvinte e cinco\b/g, "25"], [/\btrinta e cinco\b/g, "35"], [/\bvinte\b/g, "20"], [/\bquinze\b/g, "15"], [/\bdez\b/g, "10"], [/\bonze\b/g, "11"], [/\bdezesseis\b/g, "16"], [/\bdezoito\b/g, "18"], [/\btrinta\b/g, "30"], [/\bcentimetros?\b/g, "cm"]];
+const spoken = (value: string) => SPOKEN.reduce((text, [pattern, digits]) => text.replace(pattern, digits), value);
+
+const tokens = (value: string) => spoken(plain(value)).replace(/(\d+)\s*c?m\b/g, "$1").split(/[^a-z0-9]+/).filter((word) => word && !IGNORED.has(word));
 
 /** Mesma expressão escrita de outro jeito precisa dar a mesma chave. */
 export const termKey = (value: string) => [...new Set(tokens(value))].sort().join(" ");

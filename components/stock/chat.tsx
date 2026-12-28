@@ -2,9 +2,10 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { Loader2, Send } from "lucide-react";
+import { Loader2, Mic, Send, Square } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import { startDictation, joinSpeech, type Dictation, type DictationState } from "@/lib/dictation";
 import { cn } from "@/lib/utils";
 import { Proposal } from "@/components/stock/proposal";
 import { stockFetch } from "@/components/stock/types";
@@ -18,6 +19,9 @@ export function StockChat({ onChanged }: { onChanged: () => void }) {
   const [configured, setConfigured] = useState<boolean | null>(null);
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
+  const [voice, setVoice] = useState<DictationState | null>(null);
+  const voicePrefix = useRef("");
+  const dictation = useRef<Dictation | null>(null);
   const scroll = useRef<HTMLDivElement>(null);
 
   const load = useCallback(async () => {
@@ -26,6 +30,7 @@ export function StockChat({ onChanged }: { onChanged: () => void }) {
     setConfigured(data.configured);
   }, []);
 
+  useEffect(() => () => { void dictation.current?.stop(); }, []);
   useEffect(() => { load().catch((error) => toast.error(error.message)); }, [load]);
   useEffect(() => {
     const box = scroll.current;
@@ -50,6 +55,29 @@ export function StockChat({ onChanged }: { onChanged: () => void }) {
       await load().catch(() => undefined);
       setBusy(false);
     }
+  }
+
+  function listen() {
+    const typed = draft;
+    voicePrefix.current = typed;
+    dictation.current = startDictation({
+      onText: (text) => setDraft(joinSpeech([typed, text])),
+      onState: setVoice,
+      onEnd: (error) => {
+        dictation.current = null;
+        setVoice(null);
+        if (error) toast.error(error);
+      },
+    });
+  }
+
+  /** Enviar também encerra a fala, para não precisar de dois toques. */
+  async function submit() {
+    if (!dictation.current) return send(draft);
+    const before = voicePrefix.current;
+    const text = joinSpeech([before, await dictation.current.stop()]);
+    setDraft(text);
+    await send(text);
   }
 
   async function decide(id: string, apply: boolean, choices?: number[]) {
@@ -89,14 +117,24 @@ export function StockChat({ onChanged }: { onChanged: () => void }) {
         ))}
         {busy ? <div className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 size={15} className="animate-spin" /> Consultando...</div> : null}
       </div>
-      <form className="flex items-end gap-2 border-t p-3" onSubmit={(event) => { event.preventDefault(); void send(draft); }}>
+      {voice ? (
+        <p role="status" className="flex items-center gap-2 border-t px-4 pt-3 text-sm text-muted-foreground">
+          {voice === "listening" ? <span className="h-2.5 w-2.5 shrink-0 animate-pulse rounded-full bg-red-600" /> : <Loader2 size={15} className="shrink-0 animate-spin" />}
+          {voice === "listening" ? "Ouvindo. Fale e toque em enviar." : "Preparando o microfone. Na primeira vez pode baixar o português."}
+        </p>
+      ) : null}
+      <form className={cn("flex items-end gap-2 p-3", !voice && "border-t")} onSubmit={(event) => { event.preventDefault(); void submit(); }}>
         <textarea
-          aria-label="Mensagem" rows={1} maxLength={4000} value={draft} disabled={configured === false}
-          placeholder="Ex.: terminei 3 Aparecida 15"
+          aria-label="Mensagem" rows={Math.min(4, 1 + Math.floor(draft.length / 26))} maxLength={4000} value={draft} disabled={configured === false}
+          readOnly={voice !== null} placeholder="Fale ou escreva"
           className="max-h-32 min-h-11 flex-1 resize-none rounded-xl border bg-background px-3 py-2.5 text-base outline-none focus:border-indigo-500"
           onChange={(event) => setDraft(event.target.value)}
-          onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void send(draft); } }}
+          onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void submit(); } }}
         />
+        <Button type="button" size="icon" variant={voice ? "destructive" : "outline"} className="h-11 w-11 shrink-0" aria-label={voice ? "Parar de ouvir" : "Falar"} disabled={busy || configured === false}
+          onClick={() => { if (voice) void dictation.current?.stop(); else listen(); }}>
+          {voice ? <Square size={16} fill="currentColor" /> : <Mic size={18} />}
+        </Button>
         <Button type="submit" size="icon" className="h-11 w-11 shrink-0" aria-label="Enviar" disabled={busy || !draft.trim()}><Send size={18} /></Button>
       </form>
     </section>
