@@ -6,10 +6,12 @@ import { Loader2, Send } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import { Proposal } from "@/components/stock/proposal";
 import { stockFetch } from "@/components/stock/types";
+import type { Row } from "@/lib/stock-proposal";
 
-type Message = { id: string; role: "user" | "assistant"; content: string; action_id?: string | null; stock_actions?: { status: string } | null };
-const EXAMPLES = ["O que imprimo agora?", "Algum pedido vai atrasar?", "Quais peças devo ter prontas?", "Tenho 4 Nossa Senhora de parede 15 cm prontas"];
+type Message = { id: string; role: "user" | "assistant"; content: string; action_id?: string | null; stock_actions?: { status: string; payload?: { rows?: Row[] } } | null };
+const EXAMPLES = ["O que imprimo agora?", "Algum pedido vai atrasar?", "Quais peças devo ter prontas?", "Os pedidos de hoje estão prontos e sobrou 1 Nossa Senhora 15"];
 
 export function StockChat({ onChanged }: { onChanged: () => void }) {
   const [messages, setMessages] = useState<Message[]>([]);
@@ -25,7 +27,13 @@ export function StockChat({ onChanged }: { onChanged: () => void }) {
   }, []);
 
   useEffect(() => { load().catch((error) => toast.error(error.message)); }, [load]);
-  useEffect(() => { if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight; }, [messages, busy]);
+  useEffect(() => {
+    const box = scroll.current;
+    if (!box) return;
+    // Cartão novo: mostra a pergunta primeiro, não o fim dele.
+    const card = messages[messages.length - 1]?.stock_actions?.status === "pending" ? box.querySelector<HTMLElement>("[data-card]") : null;
+    box.scrollTop = card ? box.scrollTop + card.getBoundingClientRect().top - box.getBoundingClientRect().top - 8 : box.scrollHeight;
+  }, [messages, busy]);
 
   async function send(content: string) {
     if (!content.trim() || busy) return;
@@ -44,10 +52,10 @@ export function StockChat({ onChanged }: { onChanged: () => void }) {
     }
   }
 
-  async function decide(id: string, apply: boolean) {
+  async function decide(id: string, apply: boolean, choices?: number[]) {
     setBusy(true);
     try {
-      await stockFetch("actions", { method: "POST", body: { id, apply } });
+      await stockFetch("actions", { method: "POST", body: { id, apply, choices } });
       if (apply) onChanged();
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Falha ao confirmar.");
@@ -59,7 +67,7 @@ export function StockChat({ onChanged }: { onChanged: () => void }) {
 
   return (
     <section className="flex h-[calc(100dvh-20rem)] min-h-[420px] flex-col rounded-2xl border bg-card">
-      <div ref={scroll} className="flex-1 space-y-3 overflow-y-auto p-4">
+      <div ref={scroll} className="flex-1 space-y-3 overflow-y-auto p-3 sm:p-4">
         {configured === false ? (
           <div className="rounded-xl border border-amber-500/40 bg-amber-500/5 p-3 text-sm">
             Para conversar, abra <Link className="font-semibold underline" href="/configuracoes">Configurações</Link>, escolha OpenAI como provedor e salve sua API Key.
@@ -72,13 +80,10 @@ export function StockChat({ onChanged }: { onChanged: () => void }) {
           </div>
         ) : null}
         {messages.map((message) => (
-          <div key={message.id} className={cn("max-w-[88%]", message.role === "user" && "ml-auto")}>
+          <div key={message.id} data-card={message.stock_actions?.status === "pending" || undefined} className={cn(message.stock_actions?.status !== "pending" && "max-w-[88%]", message.role === "user" && "ml-auto")}>
             <div className={cn("whitespace-pre-wrap break-words rounded-2xl px-4 py-3 text-sm leading-6", message.role === "user" ? "bg-indigo-600 text-white" : "border bg-muted/40")}>{message.content}</div>
             {message.action_id && message.stock_actions?.status === "pending" ? (
-              <div className="mt-2 flex gap-2">
-                <Button type="button" className="h-11" disabled={busy} onClick={() => void decide(message.action_id!, true)}>Confirmar</Button>
-                <Button type="button" variant="outline" className="h-11" disabled={busy} onClick={() => void decide(message.action_id!, false)}>Cancelar</Button>
-              </div>
+              <Proposal rows={message.stock_actions.payload?.rows} busy={busy} onDecide={(apply, choices) => void decide(message.action_id!, apply, choices)} />
             ) : null}
           </div>
         ))}

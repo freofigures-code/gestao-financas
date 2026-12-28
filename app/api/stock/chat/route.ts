@@ -1,12 +1,12 @@
 import { z } from "zod";
 import { askStockAi, readOpenAi } from "@/lib/stock-ai";
 import { check, stockRoute } from "@/lib/stock-api";
-import { decideAction, readDecision } from "@/lib/stock-chat";
+import { decideAction, learnedChoices, readDecision } from "@/lib/stock-chat";
 import { SETUP_MESSAGE, loadPlan } from "@/lib/stock-data";
 import { isMissingTable } from "@/lib/order-status";
 
 export const maxDuration = 180;
-const FIELDS = "id,role,content,action_id,created_at,stock_actions(status)";
+const FIELDS = "id,role,content,action_id,created_at,stock_actions(status,payload)";
 
 export const GET = stockRoute(async ({ supabase }) => {
   const { data, error } = await supabase.from("stock_chat_messages").select(FIELDS).order("created_at", { ascending: false }).limit(200);
@@ -36,12 +36,17 @@ export const POST = stockRoute(async ({ supabase, userId }, request) => {
   if (pendingId && decision !== null) {
     reply = { text: await decideAction(supabase, pendingId, decision), action: null };
   } else {
-    const [history, plan] = await Promise.all([
-      supabase.from("stock_chat_messages").select("role,content").order("created_at", { ascending: false }).limit(20),
+    const [history, plan, learned] = await Promise.all([
+      supabase.from("stock_chat_messages").select("role,content,stock_actions(status,summary)").order("created_at", { ascending: false }).limit(20),
       loadPlan(supabase, userId),
+      learnedChoices(supabase),
     ]);
     check(history.error);
-    reply = await askStockAi({ supabase, plan, config, history: (history.data ?? []).reverse() as { role: "user" | "assistant"; content: string }[] });
+    reply = await askStockAi({ supabase, plan, config, learned, history: (history.data ?? []).reverse().map((row) => {
+      const card = row.stock_actions as unknown as { status: string; summary: string } | null;
+      const state = card?.status === "applied" ? "ele confirmou" : card?.status === "cancelled" ? "cancelado, nada foi salvo" : "ele ainda não confirmou";
+      return { role: row.role as "user" | "assistant", content: card ? `${row.content}\n[Cartão mostrado: ${card.summary.replace(/\n/g, "; ")}. Situação: ${state}]` : row.content };
+    }) });
   }
 
   const saved = await supabase.from("stock_chat_messages").insert({ role: "assistant", content: reply.text, action_id: reply.action?.id ?? null }).select(FIELDS).single();

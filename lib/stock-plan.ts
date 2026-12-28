@@ -58,6 +58,7 @@ export type Job = {
 
 export type Plan = {
   pieces: Piece[];
+  openOrders: { orderSn: string; shipBy: string | null; items: { pieceId: string; quantity: number }[] }[];
   jobs: Job[];
   ready: { orderSn: string; shipBy: string | null; items: string[] }[];
   toCheck: { orderSn: string; shipBy: string | null; piece: string; quantity: number }[];
@@ -211,7 +212,9 @@ export function buildPlan(input: {
   const urgent: Job[] = [];
   const ready: Plan["ready"] = [];
   const toCheck: Plan["toCheck"] = [];
+  const openOrders: Plan["openOrders"] = [];
   for (const order of input.orders.filter(isOpenOrder).sort((a, b) => due(a.shipBy) - due(b.shipBy) || a.sn.localeCompare(b.sn))) {
+    openOrders.push({ orderSn: order.sn, shipBy: order.shipBy, items: order.items.map((item) => ({ pieceId: main(item.variantId), quantity: item.quantity })) });
     let complete = true;
     const names: string[] = [];
     for (const item of order.items) {
@@ -294,5 +297,5 @@ export function buildPlan(input: {
   jobs.sort((a, b) => (a.start ?? "").localeCompare(b.start ?? ""));
 
   pieces.sort((a, b) => b.sold60 - a.sold60 || a.name.localeCompare(b.name));
-  return { pieces, jobs, ready, toCheck };
+  return { pieces, openOrders, jobs, ready, toCheck };
 }
