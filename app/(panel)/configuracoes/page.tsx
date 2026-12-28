@@ -11,6 +11,7 @@ import { PluggyConnectButton } from "@/components/pluggy-connect-button";
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { decryptSecret, encryptSecret, hashSecret } from "@/lib/crypto";
+import { distributeTotal, findOrderSn, orderGross, orderNet } from "@/lib/shopee-finance";
 import { pullPluggyData, readPluggySettings, revokePluggyItemAndClear, validatePluggyCredentials } from "@/lib/pluggy";
 
 const SHOPEE_HOST = "https://partner.shopeemobile.com";
@@ -19,10 +20,11 @@ const SHOPEE_TOKEN_PATH = "/api/v2/auth/token/get";
 const SHOPEE_REFRESH_PATH = "/api/v2/auth/access_token/get";
 const SHOPEE_ORDER_LIST_PATH = "/api/v2/order/get_order_list";
 const SHOPEE_ORDER_DETAIL_PATH = "/api/v2/order/get_order_detail";
-const SHOPEE_ESCROW_BATCH_PATH = "/api/v2/payment/get_escrow_detail_batch";
+const SHOPEE_ESCROW_PATH = "/api/v2/payment/get_escrow_detail";
 const SHOPEE_WALLET_TX_PATH = "/api/v2/payment/get_wallet_transaction_list";
 const MAX_LIST_PAGES_PER_WINDOW = 500;
 const ORDER_DETAIL_BATCH = 50;
+const ESCROW_CONCURRENCY = 5;
 const LIST_PAGE_SIZE = 100;
 const WINDOW_SECONDS = 14 * 24 * 60 * 60;
 
@@ -352,10 +354,11 @@ function saoPauloDateFromUnix(timestamp: number) {
 
 function mapShopeeStatus(status: string): SaleStatus {
   const normalized = status.trim().toUpperCase();
-  if (normalized === "UNPAID" || normalized === "IN_CANCEL" || normalized === "TO_RETURN") return "pending";
+  if (normalized === "UNPAID" || normalized === "IN_CANCEL" || normalized === "TO_RETURN" || normalized === "PENDING") return "pending";
   if (normalized === "CANCELLED") return "cancelled";
   if (
     normalized === "READY_TO_SHIP" ||
+    normalized === "INVOICE_PENDING" ||
     normalized === "PROCESSED" ||
     normalized === "RETRY_SHIP" ||
     normalized === "SHIPPED" ||
@@ -377,7 +380,7 @@ function toMoney(value: unknown, field: string) {
   }
 }
 
-function toIngestSale(order: ShopeeOrder): IngestSale {
+function toIngestSale(order: ShopeeOrder, income: Record<string, unknown> | null): IngestSale {
   const orderSn = String(order.order_sn ?? "").trim();
   const orderStatus = String(order.order_status ?? "").trim();
   if (!orderSn) throw new Error("Pedido Shopee sem Order SN");
@@ -416,19 +419,21 @@ function toIngestSale(order: ShopeeOrder): IngestSale {
 
   if (units.length === 0) throw new Error(`Pedido ${orderSn} sem unidades válidas`);
 
-  // A taxa configurada da Shopee deve incidir sobre o valor dos produtos, nunca sobre frete.
-  // model_discounted_price/model_original_price são preços unitários do item; cada unidade
-  // é enviada separadamente para preservar o arredondamento da comissão POR UNIDADE.
+  // O bruto é o "Subtotal dos Produtos" da Shopee (sem frete, já sem cupom do vendedor e reembolso).
+  // Cada unidade é enviada separadamente e o rateio fecha exatamente no total do pedido.
+  const listTotal = units.reduce((sum, unit) => sum.plus(unit.basePrice), new Decimal(0));
+  const unitGross = distributeTotal(units.map((unit) => unit.basePrice), orderGross(listTotal, income));
+
   return {
     order_sn: orderSn,
     sold_at: saoPauloDateFromUnix(dateSource),
     status: mapShopeeStatus(orderStatus),
-    items: units.map((unit) => ({
+    items: units.map((unit, index) => ({
       sku: unit.sku,
       product: unit.product,
       variant: unit.variant,
       quantity: 1,
-      unit_gross: unit.basePrice.toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toFixed(2),
+      unit_gross: unitGross[index],
     })),
   };
 }
@@ -462,11 +467,47 @@ async function collectOrderSns(config: ShopeeConfig, timeRangeField: "create_tim
   throw new Error("Limite de segurança de paginação da Shopee atingido");
 }
 
-async function ingestOrderSns(userId: string, config: ShopeeConfig, orderSns: string[]) {
-  if (orderSns.length === 0) return { imported: 0, completedOrderSns: [] as string[] };
+type OrderSyncResult = { imported: number; reconciled: number; forecast: number; orderSns: string[]; warnings: string[] };
+
+function wait(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function fetchOrderIncome(config: ShopeeConfig, orderSn: string) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      const body = await shopeeGet(config, SHOPEE_ESCROW_PATH, { order_sn: orderSn });
+      const response = body.response && typeof body.response === "object" ? body.response as Record<string, unknown> : null;
+      const income = response?.order_income;
+      if (!income || typeof income !== "object") throw new Error("liquidação sem order_income");
+      return income as Record<string, unknown>;
+    } catch (error) {
+      if (attempt >= 2) throw error;
+      await wait(500 * (attempt + 1));
+    }
+  }
+}
+
+async function fetchIncomes(config: ShopeeConfig, orderSns: string[], warnings: string[]) {
+  const incomes = new Map<string, Record<string, unknown>>();
+  for (let i = 0; i < orderSns.length; i += ESCROW_CONCURRENCY) {
+    await Promise.all(orderSns.slice(i, i + ESCROW_CONCURRENCY).map(async (orderSn) => {
+      try {
+        incomes.set(orderSn, await fetchOrderIncome(config, orderSn));
+      } catch (error) {
+        warnings.push(`Pedido ${orderSn} sem liquidação da Shopee (${describeError(error)})`);
+      }
+    }));
+  }
+  if (orderSns.length > 0 && incomes.size === 0) {
+    throw new Error(`A Shopee não devolveu nenhuma liquidação. ${warnings[0] ?? ""}`.trim());
+  }
+  return incomes;
+}
+
+async function ingestOrderSns(userId: string, config: ShopeeConfig, orderSns: string[]): Promise<OrderSyncResult> {
+  const result: OrderSyncResult = { imported: 0, reconciled: 0, forecast: 0, orderSns: [], warnings: [] };
   const admin = createAdminClient();
-  let imported = 0;
-  const completedOrderSns = new Set<string>();
 
   for (let i = 0; i < orderSns.length; i += ORDER_DETAIL_BATCH) {
     const batch = orderSns.slice(i, i + ORDER_DETAIL_BATCH);
@@ -477,34 +518,139 @@ async function ingestOrderSns(userId: string, config: ShopeeConfig, orderSns: st
     const response = body.response && typeof body.response === "object" ? (body.response as Record<string, unknown>) : null;
     if (!response || !Array.isArray(response.order_list)) throw new Error("Resposta de get_order_detail sem order_list");
     const orders = response.order_list as ShopeeOrder[];
-    for (const order of orders) {
-      if (String(order.order_status ?? "").trim().toUpperCase() === "COMPLETED" && order.order_sn) {
-        completedOrderSns.add(String(order.order_sn));
-      }
-    }
-    const sales = orders.map(toIngestSale);
-    if (sales.length === 0) continue;
+    if (orders.length === 0) continue;
+
+    // Toda venda paga usa a liquidação da própria Shopee; a regra 20% + fixa vira apenas reserva.
+    const paidSns = orders
+      .filter((order) => mapShopeeStatus(String(order.order_status ?? "")) === "paid")
+      .map((order) => String(order.order_sn ?? "").trim());
+    const incomes = await fetchIncomes(config, paidSns, result.warnings);
+
+    const sales = orders.map((order) => toIngestSale(order, incomes.get(String(order.order_sn ?? "").trim()) ?? null));
     const { data, error } = await admin.rpc("ingest_sales_batch", { p_user_id: userId, p_sales: sales, p_source: "integration" });
     if (error) throwSupabaseError("ingest_sales_batch", error);
-    imported += Number(data ?? sales.length);
+    result.imported += Number(data ?? sales.length);
+    result.orderSns.push(...sales.map((sale) => sale.order_sn));
+
+    for (const order of orders) {
+      const orderSn = String(order.order_sn ?? "").trim();
+      const income = incomes.get(orderSn);
+      if (!income) continue;
+      const net = orderNet(income);
+      if (net === null) {
+        result.warnings.push(`Pedido ${orderSn} sem renda informada pela Shopee`);
+        continue;
+      }
+      const { error: escrowError } = await admin.rpc("apply_shopee_escrow", {
+        p_user_id: userId,
+        p_order_sn: orderSn,
+        p_actual_net: net.toFixed(2),
+        p_commission: optionalMoney(income.net_commission_fee) ?? optionalMoney(income.commission_fee) ?? "0.00",
+        p_service: optionalMoney(income.net_service_fee) ?? optionalMoney(income.service_fee) ?? "0.00",
+        p_transaction: optionalMoney(income.seller_transaction_fee) ?? "0.00",
+        p_reconciled_at: new Date().toISOString(),
+      });
+      if (escrowError) throwSupabaseError("apply_shopee_escrow", escrowError);
+
+      if (String(order.order_status ?? "").trim().toUpperCase() === "COMPLETED") {
+        result.reconciled += 1;
+      } else {
+        // Antes de concluir, o valor é uma previsão da Shopee e ainda pode mudar:
+        // sem data de conciliação, o painel mostra "Previsto" em vez de "Real".
+        const { error: forecastError } = await admin
+          .from("sales")
+          .update({ shopee_reconciled_at: null })
+          .eq("user_id", userId)
+          .eq("order_sn", orderSn);
+        if (forecastError) throwSupabaseError("previsão do pedido", forecastError);
+        result.forecast += 1;
+      }
+    }
   }
 
-  return { imported, completedOrderSns: [...completedOrderSns] };
+  return result;
 }
 
 async function syncRange(userId: string, config: ShopeeConfig, from: number, to: number, field: "create_time" | "update_time") {
-  let imported = 0;
-  const completedOrderSns = new Set<string>();
-  let cursorFrom = from;
-  while (cursorFrom <= to) {
+  const sns = new Set<string>();
+  for (let cursorFrom = from; cursorFrom <= to; cursorFrom += WINDOW_SECONDS) {
     const cursorTo = Math.min(to, cursorFrom + WINDOW_SECONDS - 1);
-    const sns = await collectOrderSns(config, field, cursorFrom, cursorTo);
-    const result = await ingestOrderSns(userId, config, sns);
-    imported += result.imported;
-    result.completedOrderSns.forEach((sn) => completedOrderSns.add(sn));
-    cursorFrom = cursorTo + 1;
+    (await collectOrderSns(config, field, cursorFrom, cursorTo)).forEach((sn) => sns.add(sn));
   }
-  return { imported, completedOrderSns: [...completedOrderSns] };
+  return ingestOrderSns(userId, config, [...sns]);
+}
+
+/** Pedidos com movimento na carteira (liberação, ajuste, compensação) são relidos para captar mudanças tardias. */
+async function refreshWalletOrders(userId: string, config: ShopeeConfig, orders: OrderSyncResult, walletOrderSns: string[]) {
+  const done = new Set(orders.orderSns);
+  const pending = walletOrderSns.filter((orderSn) => !done.has(orderSn));
+  if (pending.length === 0) return orders;
+  const extra = await ingestOrderSns(userId, config, pending);
+  return {
+    imported: orders.imported + extra.imported,
+    reconciled: orders.reconciled + extra.reconciled,
+    forecast: orders.forecast + extra.forecast,
+    orderSns: [...orders.orderSns, ...extra.orderSns],
+    warnings: [...orders.warnings, ...extra.warnings],
+  } satisfies OrderSyncResult;
+}
+
+/**
+ * Converte Pix enviado da carteira em transferência para o banco. Corrige também o histórico:
+ * versões anteriores gravavam esses saques como despesa e derrubavam o resultado do negócio.
+ */
+async function normalizePixWithdrawals(userId: string) {
+  const admin = createAdminClient();
+  const { data: rows, error } = await admin
+    .from("cash_movements")
+    .select("id,occurred_at,direction,amount,source_key,metadata")
+    .eq("user_id", userId)
+    .eq("source_type", "shopee_wallet")
+    .neq("movement_kind", "transfer")
+    .like("metadata->>transaction_type", "PIX_TRANSFER_SEND_%")
+    .limit(1000);
+  if (error) throwSupabaseError("saques via Pix", error);
+  if (!rows?.length) return 0;
+
+  const { data: bank, error: bankError } = await admin
+    .from("cash_accounts")
+    .select("id")
+    .eq("user_id", userId)
+    .eq("kind", "bank")
+    .eq("active", true)
+    .order("created_at")
+    .limit(1)
+    .maybeSingle();
+  if (bankError) throwSupabaseError("conta bancária", bankError);
+
+  for (const row of rows) {
+    const returned = row.direction === "in";
+    const description = returned ? "Saque Shopee via Pix devolvido" : "Saque Shopee via Pix";
+    if (bank) {
+      // Mesma chave-base do movimento da carteira: ao ressincronizar, a RPC remove os dois lados juntos.
+      const { error: mirrorError } = await admin.from("cash_movements").upsert({
+        user_id: userId,
+        account_id: bank.id,
+        occurred_at: row.occurred_at,
+        direction: returned ? "out" : "in",
+        amount: row.amount,
+        movement_kind: "transfer",
+        affects_result: false,
+        source_type: "shopee_withdrawal",
+        source_key: `${row.source_key}:bank`,
+        description,
+        metadata: row.metadata ?? {},
+      }, { onConflict: "user_id,source_type,source_key,account_id,direction" });
+      if (mirrorError) throwSupabaseError("saque via Pix no banco", mirrorError);
+    }
+    const { error: updateError } = await admin
+      .from("cash_movements")
+      .update({ movement_kind: "transfer", affects_result: false, description })
+      .eq("id", row.id)
+      .eq("user_id", userId);
+    if (updateError) throwSupabaseError("saque via Pix na carteira", updateError);
+  }
+  return rows.length;
 }
 
 function signedMoney(value: unknown, field: string) {
@@ -527,45 +673,6 @@ function optionalMoney(value: unknown) {
   }
 }
 
-async function reconcileCompletedEscrow(userId: string, config: ShopeeConfig, orderSns: string[]) {
-  if (orderSns.length === 0) return 0;
-  const admin = createAdminClient();
-  let reconciled = 0;
-
-  for (let i = 0; i < orderSns.length; i += 20) {
-    const batch = orderSns.slice(i, i + 20);
-    const body = await shopeePost(config, SHOPEE_ESCROW_BATCH_PATH, { order_sn_list: batch });
-    const response = Array.isArray(body.response) ? body.response : [];
-    for (const rawEntry of response) {
-      if (!rawEntry || typeof rawEntry !== "object") continue;
-      const entry = rawEntry as Record<string, unknown>;
-      const detail = entry.escrow_detail && typeof entry.escrow_detail === "object" ? entry.escrow_detail as Record<string, unknown> : null;
-      if (!detail) continue;
-      const orderSn = String(detail.order_sn ?? "").trim();
-      const income = detail.order_income && typeof detail.order_income === "object" ? detail.order_income as Record<string, unknown> : null;
-      if (!orderSn || !income) continue;
-      const actualNet = optionalMoney(income.escrow_amount);
-      if (actualNet === null) continue;
-
-      const commission = optionalMoney(income.net_commission_fee) ?? optionalMoney(income.commission_fee) ?? "0.00";
-      const service = optionalMoney(income.net_service_fee) ?? optionalMoney(income.service_fee) ?? "0.00";
-      const transactionFee = optionalMoney(income.seller_transaction_fee) ?? "0.00";
-      const { error } = await admin.rpc("apply_shopee_escrow", {
-        p_user_id: userId,
-        p_order_sn: orderSn,
-        p_actual_net: actualNet,
-        p_commission: commission,
-        p_service: service,
-        p_transaction: transactionFee,
-        p_reconciled_at: new Date().toISOString(),
-      });
-      if (error) throwSupabaseError("apply_shopee_escrow", error);
-      reconciled += 1;
-    }
-  }
-  return reconciled;
-}
-
 async function syncWalletRange(userId: string, config: ShopeeConfig, from: number, to: number) {
   const admin = createAdminClient();
   let processed = 0;
@@ -575,6 +682,8 @@ async function syncWalletRange(userId: string, config: ShopeeConfig, from: numbe
   let orderIncomeTotal = new Decimal(0);
   let latestBalance: string | null = null;
   let latestBalanceCreateTime = 0;
+  const walletOrderSns = new Set<string>();
+  const warnings: string[] = [];
   let cursorFrom = from;
 
   function withdrawalPriority(raw: Record<string, unknown>) {
@@ -660,7 +769,8 @@ async function syncWalletRange(userId: string, config: ShopeeConfig, from: numbe
 
       const withdrawalId = tx.withdrawal_id == null ? "" : String(tx.withdrawal_id);
       const rootWithdrawalId = tx.root_withdrawal_id == null ? "" : String(tx.root_withdrawal_id);
-      const orderSn = String(tx.order_sn ?? "").trim();
+      const originalOrderSn = String(tx.order_sn ?? "").trim();
+      const orderSn = originalOrderSn || findOrderSn(tx.txn_title, tx.description, tx.reason);
       const refundSn = String(tx.refund_sn ?? "").trim();
       const amount = signedMoney(tx.amount, "Valor da transação da carteira");
       const currentBalance = optionalMoney(tx.current_balance);
@@ -677,7 +787,7 @@ async function syncWalletRange(userId: string, config: ShopeeConfig, from: numbe
         transactionType,
         withdrawalId,
         rootWithdrawalId,
-        orderSn,
+        originalOrderSn,
         refundSn,
         amount,
         transactionFee,
@@ -722,6 +832,7 @@ async function syncWalletRange(userId: string, config: ShopeeConfig, from: numbe
 
       if (normalizedStatus === "COMPLETED") completed += 1;
       if (recorded === true) appliedToCash += 1;
+      if (orderSn && normalizedStatus === "COMPLETED") walletOrderSns.add(orderSn);
 
       const isOrderIncome =
         normalizedStatus === "COMPLETED" &&
@@ -743,31 +854,15 @@ async function syncWalletRange(userId: string, config: ShopeeConfig, from: numbe
         latestBalance = currentBalance;
       }
 
-      const isZeroWithdrawalLifecycle =
-        amountDecimal.isZero() &&
-        (
-          normalizedType === "202" ||
-          normalizedType === "203" ||
-          normalizedType === "WITHDRAWAL_COMPLETED" ||
-          normalizedType === "WITHDRAW_COMPLETED" ||
-          normalizedType === "WITHDRAWAL_CANCELLED" ||
-          normalizedType === "WITHDRAWAL_CANCELED" ||
-          normalizedType === "WITHDRAW_CANCELLED" ||
-          normalizedType === "WITHDRAW_CANCELED"
-        );
-
-      // MONEY_IN/MONEY_OUT concluído deve gerar caixa. A única exceção legítima é
-      // o evento 202/203 com amount=0: ele é um evento de ciclo do saque e pode ser
-      // resolvido pelo 201 correspondente; nunca deve interromper a leitura do mês.
+      // Valor zero é apenas aviso de etapa (ex.: PIX_TRANSFER_SEND_COMPLETED) e não movimenta dinheiro.
+      // Um movimento com valor que não virou caixa é avisado, mas nunca interrompe os demais.
       if (
         normalizedStatus === "COMPLETED" &&
         (normalizedFlow === "MONEY_IN" || normalizedFlow === "MONEY_OUT") &&
         recorded !== true &&
-        !isZeroWithdrawalLifecycle
+        !amountDecimal.isZero()
       ) {
-        throw new Error(
-          `Transação concluída da Carteira Shopee não virou caixa: type=${transactionType}, money_flow=${moneyFlow}, amount=${amount}, order_sn=${orderSn || "sem pedido"}`,
-        );
+        warnings.push(`Movimento ${transactionType} de R$ ${amount.replace(".", ",")} não entrou no caixa`);
       }
     }
 
@@ -781,7 +876,17 @@ async function syncWalletRange(userId: string, config: ShopeeConfig, from: numbe
     orderIncomeCount,
     orderIncomeTotal: orderIncomeTotal.toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toFixed(2),
     latestBalance,
+    orderSns: [...walletOrderSns],
+    warnings,
   };
+}
+
+function syncMessage(prefix: string, orders: OrderSyncResult, wallet: Awaited<ReturnType<typeof syncWalletRange>>) {
+  const warnings = [...wallet.warnings, ...orders.warnings];
+  const summary = `${prefix}: ${orders.imported} pedido(s) atualizados, ${orders.reconciled} com valor real e ${orders.forecast} com previsão da Shopee. Carteira: ${wallet.orderIncomeCount} liberação(ões) somando R$ ${wallet.orderIncomeTotal.replace(".", ",")}; saldo R$ ${(wallet.latestBalance ?? "0.00").replace(".", ",")}.`;
+  if (warnings.length === 0) return summary;
+  const shown = warnings.slice(0, 5).join("; ");
+  return `${summary} Atenção, ${warnings.length} aviso(s): ${shown}${warnings.length > 5 ? "; ..." : ""}.`;
 }
 
 async function saveFees(formData: FormData) {
@@ -967,10 +1072,11 @@ async function syncRecentShopee() {
     // que tenham sido perdidos por uma execução anterior sem duplicar o caixa.
     const walletFrom = firstDayThisMonth;
 
-    const orders = await syncRange(user.id, config, ordersFrom, now, "update_time");
-    const reconciled = await reconcileCompletedEscrow(user.id, config, orders.completedOrderSns);
+    let orders = await syncRange(user.id, config, ordersFrom, now, "update_time");
     const wallet = await syncWalletRange(user.id, config, walletFrom, now);
-    const syncedAt = Date.now();
+    await normalizePixWithdrawals(user.id);
+    orders = await refreshWalletOrders(user.id, config, orders, wallet.orderSns);
+    const syncedAt = now * 1000;
     await writeShopeeConfig(user.id, { ...config, lastSyncAt: syncedAt, lastWalletSyncAt: syncedAt });
     revalidatePath("/dashboard");
     revalidatePath("/vendas");
@@ -979,7 +1085,7 @@ async function syncRecentShopee() {
     revalidatePath("/contas-pagar");
     revalidatePath("/resumo");
     revalidatePath("/configuracoes");
-    message = `Shopee sincronizada: ${wallet.processed} transação(ões) da carteira lida(s); ${wallet.orderIncomeCount} entrada(s) de pedidos somando R$ ${wallet.orderIncomeTotal.replace(".", ",")}; saldo mais recente R$ ${(wallet.latestBalance ?? "0.00").replace(".", ",")}. Pedidos importados: ${orders.imported}; liquidações conciliadas: ${reconciled}.`;
+    message = syncMessage("Shopee sincronizada", orders, wallet);
   } catch (error) {
     console.error("ERRO SYNC SHOPEE:", error);
     errorMessage = describeError(error, "Falha desconhecida ao sincronizar a Shopee.");
@@ -1018,9 +1124,10 @@ async function syncShopeeMonth(formData: FormData) {
   let errorMessage = "";
   try {
     config = await refreshShopeeToken(user.id, config);
-    const orders = await syncRange(user.id, config, from, to, "create_time");
-    const reconciled = await reconcileCompletedEscrow(user.id, config, orders.completedOrderSns);
+    let orders = await syncRange(user.id, config, from, to, "create_time");
     const wallet = await syncWalletRange(user.id, config, from, to);
+    await normalizePixWithdrawals(user.id);
+    orders = await refreshWalletOrders(user.id, config, orders, wallet.orderSns);
     revalidatePath("/dashboard");
     revalidatePath("/vendas");
     revalidatePath("/produtos");
@@ -1028,7 +1135,7 @@ async function syncShopeeMonth(formData: FormData) {
     revalidatePath("/contas-pagar");
     revalidatePath("/resumo");
     revalidatePath("/configuracoes");
-    message = `Mês ${month}: ${wallet.processed} transação(ões) da carteira lida(s); ${wallet.orderIncomeCount} entrada(s) de pedidos somando R$ ${wallet.orderIncomeTotal.replace(".", ",")}; saldo mais recente R$ ${(wallet.latestBalance ?? "0.00").replace(".", ",")}. Pedidos importados: ${orders.imported}; liquidações conciliadas: ${reconciled}.`;
+    message = syncMessage(`Mês ${month}`, orders, wallet);
   } catch (error) {
     console.error("ERRO IMPORTAÇÃO SHOPEE:", error);
     errorMessage = describeError(error, "Falha desconhecida ao importar o mês da Shopee.");
